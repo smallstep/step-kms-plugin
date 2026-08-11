@@ -106,12 +106,12 @@ func (v *value) Set(s string) error {
 		s = v.Normalize(s)
 	}
 	for _, a := range v.Allowed {
-		if a == s {
+		if s == v.Normalize(a) {
 			v.Value = a
 			return nil
 		}
 	}
-	return fmt.Errorf("value for flag --%s is not valid, options are %s", v.Name, strings.Join(v.Allowed, ","))
+	return fmt.Errorf("value for flag --%s is not valid, options are %s", v.Name, strings.Join(v.Allowed, ", "))
 }
 
 func (v *value) Type() string {

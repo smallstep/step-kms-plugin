@@ -41,7 +41,7 @@ var createCmd = &cobra.Command{
 	Long: `Creates a private key in the KMS and prints its public key.
 
 This command creates a new asymmetric key pair on the KMS. By default,
-it creates an EC P-256 key, but the --kty, --crv and --size flags can be
+it creates an EC P-384 key, but the --kty, --crv and --size flags can be
 combined to adjust the key properties. RSA and EC keys are broadly
 supported, but as of 2023 Ed25519 (OKP) support is very limited.
 
@@ -50,7 +50,7 @@ generated key-id.
 
 Keys in a PKCS #11 module requires an id in hexadecimal as well as a label
 (e.g. pkcs11:id=10ab;object=my-label).`,
-	Example: `  # Create an EC P-256 private key in a PKCS #11 module:
+	Example: `  # Create an EC P-384 private key in a PKCS #11 module:
   step-kms-plugin create \
   'pkcs11:module-path=/path/to/libsofthsm2.so;token=softhsm;id=1000;object=my-key?pin-value=pass'
 
@@ -135,7 +135,7 @@ Keys in a PKCS #11 module requires an id in hexadecimal as well as a label
 
 		signatureAlgorithm := getSignatureAlgorithm(kty, crv, alg, pss)
 		if signatureAlgorithm == apiv1.UnspecifiedSignAlgorithm {
-			return fmt.Errorf("failed to get a signature algorithm with kty: %q, crv: %q, hash: %q", kty, crv, alg)
+			return fmt.Errorf("failed to get a signature algorithm with kty: %q, crv: %q, alg: %q", kty, crv, alg)
 		}
 
 		protectionLevel := getProtectionLevel(pl)
@@ -289,7 +289,7 @@ type akpParams struct {
 }
 
 var akpSignatureAlgorithmMapping = map[akpParams]apiv1.SignatureAlgorithm{
-	{""}:          apiv1.MLDSA65,
+	{""}:          apiv1.MLDSA44,
 	{"ML-DSA-44"}: apiv1.MLDSA44,
 	{"ML-DSA-65"}: apiv1.MLDSA65,
 	{"ML-DSA-87"}: apiv1.MLDSA87,
@@ -318,7 +318,13 @@ func getSignatureAlgorithm(kty, crv, alg string, pss bool) apiv1.SignatureAlgori
 	case "OKP":
 		return okpSignatureAlgorithmMapping[okpParams{crv}]
 	case "AKP":
-		return akpSignatureAlgorithmMapping[akpParams{crv}]
+		return akpSignatureAlgorithmMapping[akpParams{alg}]
+	case "ML-DSA-44":
+		return akpSignatureAlgorithmMapping[akpParams{"ML-DSA-44"}]
+	case "ML-DSA-65":
+		return akpSignatureAlgorithmMapping[akpParams{"ML-DSA-65"}]
+	case "ML-DSA-87":
+		return akpSignatureAlgorithmMapping[akpParams{"ML-DSA-87"}]
 	default:
 		return ecSignatureAlgorithmMapping[ecParams{crv}]
 	}
@@ -342,8 +348,8 @@ func init() {
 	flags := createCmd.Flags()
 	flags.SortFlags = false
 
-	kty := flagutil.UpperValue("kty", []string{"EC", "RSA", "OKP", "AKP"}, "EC")
-	crv := flagutil.NormalizedValue("crv", []string{"P256", "P384", "P521", "Ed25519"}, "P256")
+	kty := flagutil.UpperValue("kty", []string{"EC", "RSA", "OKP", "AKP", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87"}, "EC")
+	crv := flagutil.NormalizedValue("crv", []string{"P256", "P384", "P521", "Ed25519"}, "P384")
 	alg := flagutil.NormalizedValue("alg", []string{"SHA256", "SHA384", "SHA512", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87"}, "SHA256")
 	format := flagutil.NormalizedValue("format", []string{"PKIX", "PKCS1", "TSS2"}, "PKIX")
 	protectionLevel := flagutil.UpperValue("protection-level", []string{"SOFTWARE", "HSM"}, "SOFTWARE")
@@ -354,7 +360,7 @@ func init() {
 	flags.Var(crv, "crv", "The elliptic `curve` to use for EC and OKP key types.\nOptions are P256, P384, P521 or Ed25519 on OKP")
 	flags.Int("size", 3072, "The key size for an RSA key")
 	flags.Var(alg, "alg", "The hashing `algorithm` to use on RSA PKCS #1 and RSA-PSS signatures\n"+
-		`or the algorithm used on ML-DSA keys. Options are:
+		`or the algorithm used on ML-DSA keys when --kty AKP is used. Options are:
  * SHA256, SHA384 or SHA512 for RSA keys.
  * ML-DSA-44, ML-DSA-65 or ML-DSA-87 for ML-DSA keys.`)
 	flags.Var(protectionLevel, "protection-level", "The protection `level` used on some Cloud KMSs.\nOptions are SOFTWARE or HSM")

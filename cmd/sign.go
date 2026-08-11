@@ -39,6 +39,7 @@ import (
 	"go.step.sm/crypto/kms"
 	"go.step.sm/crypto/kms/apiv1"
 	"go.step.sm/crypto/kms/pkcs11"
+	"go.step.sm/crypto/mldsa"
 	"go.step.sm/crypto/sshutil"
 
 	"github.com/smallstep/step-kms-plugin/internal/flagutil"
@@ -294,6 +295,8 @@ func getSignerOptions(km kms.KeyManager, pub crypto.PublicKey, alg string, pss b
 		return h, nil
 	case ed25519.PublicKey:
 		return crypto.Hash(0), nil
+	case *mldsa.PublicKey:
+		return crypto.Hash(0), nil
 	case *agent.Key, ssh.PublicKey:
 		pk, err := sshutil.CryptoPublicKey(pub)
 		if err != nil {
@@ -301,7 +304,7 @@ func getSignerOptions(km kms.KeyManager, pub crypto.PublicKey, alg string, pss b
 		}
 		return getSignerOptions(km, pk, alg, pss, saltLength)
 	default:
-		return getSignerOptionsDefault(pub)
+		return nil, fmt.Errorf("unsupported public key type %T", pub)
 	}
 }
 
@@ -316,6 +319,12 @@ func verifySignature(signer crypto.Signer, data, sig []byte, so crypto.SignerOpt
 		return rsa.VerifyPKCS1v15(pub, so.HashFunc(), data, sig) == nil
 	case ed25519.PublicKey:
 		return ed25519.Verify(pub, data, sig)
+	case *mldsa.PublicKey:
+		var opts *mldsa.Options
+		if o, ok := so.(*mldsa.Options); ok {
+			opts = o
+		}
+		return mldsa.Verify(pub, data, sig, opts) == nil
 	case ssh.PublicKey:
 		// Attempt to use the last signature if available.
 		if s, ok := signer.(interface{ LastSignature() *ssh.Signature }); ok {
@@ -330,7 +339,7 @@ func verifySignature(signer crypto.Signer, data, sig []byte, so crypto.SignerOpt
 			Blob:   sig,
 		}) == nil
 	default:
-		return verifySignatureDefault(signer, data, sig, so)
+		return false
 	}
 }
 
