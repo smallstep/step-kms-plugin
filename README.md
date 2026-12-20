@@ -176,10 +176,11 @@ Our PKCS #11 implementation requires always an object id (`id=1000`) and label
 (`object=my-key`) to create the key. We will add those as part of the URI that
 defines the module to use.
 
-By default, the create command creates an EC P-256 key:
+By default, the create command creates an EC P-384 key. Here we are using
+`--crv` to create a P-256 key instead:
 
 ```console
-$ step kms create 'pkcs11:token=smallstep;id=1000;object=my-p256?pin-value=password'
+$ step kms create --crv P256 'pkcs11:token=smallstep;id=1000;object=my-p256?pin-value=password'
 -----BEGIN PUBLIC KEY-----
 MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEjg5Zs/fSuvfodhZQcxcu07deKsdX
 sQf46/JPxQ39kPIkhD+onVVxCl462yMGVTQeLDCN3fwImoOdqZ3eKhoQOA==
@@ -210,6 +211,15 @@ mPaCwE78GB3Bsi50Bp4+UI9KBcp+JARdPKocd6RvASDX1KpALpFhgqrC05+JfKA+
 /51QMYY1mlJn7izHmwYJr0DRn1usrh5mtJEcOtwiNKR3bo1LI00XW93DIA442IzA
 KqMBZrEYmuy+oL6Jy9Ys4nOVWEzFcOjmUWyjFOMMG/89AgMBAAE=
 -----END PUBLIC KEY-----
+```
+
+ML-DSA keys use the key type `AKP`, and the `--alg` flag selects the parameter
+set: `ML-DSA-44` (default), `ML-DSA-65` or `ML-DSA-87`. ML-DSA requires a KMS
+that supports it and a `step-kms-plugin` built with Go 1.27 or later:
+
+```console
+$ step kms create --kty AKP 'pkcs11:token=smallstep;id=1003;object=my-mldsa44?pin-value=password'
+$ step kms create --kty AKP --alg ML-DSA-65 'pkcs11:token=smallstep;id=1004;object=my-mldsa65?pin-value=password'
 ```
 
 SoftHSM 2 does not support creating an extractable key, but on other devices, it

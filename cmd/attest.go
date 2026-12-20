@@ -20,9 +20,9 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -33,6 +33,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"go.step.sm/crypto/kms/apiv1"
+	"go.step.sm/crypto/mldsa"
 	"go.step.sm/crypto/pemutil"
 
 	"github.com/smallstep/step-kms-plugin/internal/flagutil"
@@ -209,31 +210,104 @@ func getAttestationData(in string) ([]byte, error) {
 	return io.ReadAll(os.Stdin)
 }
 
-func printAttestationObject(format string, certs []*x509.Certificate, signer crypto.Signer, data []byte, params *apiv1.CertificationParameters) error {
-	var alg int64
-	var digest []byte
-	var opts crypto.SignerOpts
-	switch k := signer.Public().(type) {
+// COSE algorithm identifiers used in the attestation statement.
+const (
+	coseAlgES256   int64 = -7
+	coseAlgES384   int64 = -35
+	coseAlgES512   int64 = -36
+	coseAlgPS256   int64 = -37
+	coseAlgPS384   int64 = -38
+	coseAlgPS512   int64 = -39
+	coseAlgRS256   int64 = -257
+	coseAlgRS384   int64 = -258
+	coseAlgRS512   int64 = -259
+	coseAlgRS1     int64 = -65535
+	coseAlgEdDSA   int64 = -8
+	coseAlgMLDSA44 int64 = -48
+	coseAlgMLDSA65 int64 = -49
+	coseAlgMLDSA87 int64 = -50
+)
+
+// getAttestationAlgorithm returns the COSE algorithm identifier and the hash
+// used to sign the attestation data with the given key. The hash is 0 for those
+// keys that sign the data itself, like Ed25519 or ML-DSA.
+func getAttestationAlgorithm(pub crypto.PublicKey) (int64, crypto.Hash, error) {
+	switch k := pub.(type) {
 	case *ecdsa.PublicKey:
-		if k.Curve != elliptic.P256() {
-			return fmt.Errorf("unsupported elliptic curve %s", k.Curve)
+		switch k.Curve {
+		case elliptic.P256():
+			return coseAlgES256, crypto.SHA256, nil
+		case elliptic.P384():
+			return coseAlgES384, crypto.SHA384, nil
+		case elliptic.P521():
+			return coseAlgES512, crypto.SHA512, nil
+		default:
+			return 0, 0, fmt.Errorf("unsupported elliptic curve %s", k.Curve.Params().Name)
 		}
-		alg = -7 // ES256
-		opts = crypto.SHA256
-		sum := sha256.Sum256(data)
-		digest = sum[:]
 	case *rsa.PublicKey:
 		// TODO(mariano): support for PS256 (-37)
-		alg = -257 // RS256
-		opts = crypto.SHA256
-		sum := sha256.Sum256(data)
-		digest = sum[:]
+		return coseAlgRS256, crypto.SHA256, nil
 	case ed25519.PublicKey:
-		alg = -8 // EdDSA
-		opts = crypto.Hash(0)
-		digest = data
+		return coseAlgEdDSA, 0, nil
+	case *mldsa.PublicKey:
+		switch k.Parameters() {
+		case mldsa.MLDSA44():
+			return coseAlgMLDSA44, 0, nil
+		case mldsa.MLDSA65():
+			return coseAlgMLDSA65, 0, nil
+		case mldsa.MLDSA87():
+			return coseAlgMLDSA87, 0, nil
+		default:
+			return 0, 0, fmt.Errorf("unsupported ML-DSA parameter set %s", k.Parameters())
+		}
 	default:
-		return fmt.Errorf("unsupported public key type %T", k)
+		return 0, 0, fmt.Errorf("unsupported public key type %T", k)
+	}
+}
+
+// TPM 2.0 algorithm identifiers used in a TPMT_SIGNATURE structure.
+const (
+	tpmAlgSHA1   uint16 = 0x0004
+	tpmAlgSHA256 uint16 = 0x000B
+	tpmAlgSHA384 uint16 = 0x000C
+	tpmAlgSHA512 uint16 = 0x000D
+	tpmAlgRSASSA uint16 = 0x0014
+	tpmAlgRSAPSS uint16 = 0x0016
+	tpmAlgECDSA  uint16 = 0x0018
+)
+
+// tpmSignatureAlgorithmMapping maps the signature scheme and the hash of a
+// TPMT_SIGNATURE to its COSE algorithm identifier.
+var tpmSignatureAlgorithmMapping = map[[2]uint16]int64{
+	{tpmAlgRSASSA, tpmAlgSHA1}:   coseAlgRS1,
+	{tpmAlgRSASSA, tpmAlgSHA256}: coseAlgRS256,
+	{tpmAlgRSASSA, tpmAlgSHA384}: coseAlgRS384,
+	{tpmAlgRSASSA, tpmAlgSHA512}: coseAlgRS512,
+	{tpmAlgRSAPSS, tpmAlgSHA256}: coseAlgPS256,
+	{tpmAlgRSAPSS, tpmAlgSHA384}: coseAlgPS384,
+	{tpmAlgRSAPSS, tpmAlgSHA512}: coseAlgPS512,
+	{tpmAlgECDSA, tpmAlgSHA256}:  coseAlgES256,
+	{tpmAlgECDSA, tpmAlgSHA384}:  coseAlgES384,
+	{tpmAlgECDSA, tpmAlgSHA512}:  coseAlgES512,
+}
+
+// getTPMSignatureAlgorithm returns the COSE algorithm identifier of a signature
+// encoded as a TPMT_SIGNATURE structure. This structure starts with the
+// signature scheme followed by the hash algorithm, both as big-endian uint16s.
+func getTPMSignatureAlgorithm(sig []byte) (int64, bool) {
+	if len(sig) < 4 {
+		return 0, false
+	}
+	alg, ok := tpmSignatureAlgorithmMapping[[2]uint16{
+		binary.BigEndian.Uint16(sig), binary.BigEndian.Uint16(sig[2:]),
+	}]
+	return alg, ok
+}
+
+func printAttestationObject(format string, certs []*x509.Certificate, signer crypto.Signer, data []byte, params *apiv1.CertificationParameters) error {
+	alg, hash, err := getAttestationAlgorithm(signer.Public())
+	if err != nil {
+		return err
 	}
 
 	stmt := map[string]interface{}{
@@ -249,6 +323,12 @@ func printAttestationObject(format string, certs []*x509.Certificate, signer cry
 		if params == nil {
 			return errors.New("TPM key attestation requires CertificationParameters to be set")
 		}
+		// The alg identifies the algorithm used by the AK to sign certInfo, and
+		// not the one of the attested key. It falls back to the latter if the
+		// signature cannot be identified.
+		if sigAlg, ok := getTPMSignatureAlgorithm(params.CreateSignature); ok {
+			stmt["alg"] = sigAlg
+		}
 		stmt["ver"] = "2.0"
 		stmt["sig"] = params.CreateSignature // signature over the (empty) data is ignored for the tpm format
 		stmt["certInfo"] = params.CreateAttestation
@@ -257,7 +337,13 @@ func printAttestationObject(format string, certs []*x509.Certificate, signer cry
 		// Sign proves possession of private key. Per recommendation at
 		// https://w3c.github.io/webauthn/#sctn-signature-attestation-types, we use
 		// CBOR to encode the signature.
-		sig, err := signer.Sign(rand.Reader, digest, opts)
+		digest := data
+		if hash != 0 {
+			h := hash.New()
+			h.Write(data)
+			digest = h.Sum(nil)
+		}
+		sig, err := signer.Sign(rand.Reader, digest, hash)
 		if err != nil {
 			return fmt.Errorf("failed to sign key authorization: %w", err)
 		}

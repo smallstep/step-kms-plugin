@@ -48,9 +48,10 @@ type value struct {
 // a given list.
 func Value(name string, allowed []string, defaultValue string) pflag.Value {
 	return &value{
-		Name:    name,
-		Allowed: allowed,
-		Value:   defaultValue,
+		Name:      name,
+		Allowed:   allowed,
+		Value:     defaultValue,
+		Normalize: func(s string) string { return s },
 	}
 }
 
@@ -102,9 +103,7 @@ func (v *value) String() string {
 }
 
 func (v *value) Set(s string) error {
-	if v.Normalize != nil {
-		s = v.Normalize(s)
-	}
+	s = v.Normalize(s)
 	for _, a := range v.Allowed {
 		if s == v.Normalize(a) {
 			v.Value = a
