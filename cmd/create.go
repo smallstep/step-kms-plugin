@@ -116,9 +116,14 @@ Keys in a PKCS #11 module requires an id in hexadecimal as well as a label
 		pinPolicy := pinPolicyMapping[flagutil.MustString(flags, "pin-policy")]
 		touchPolicy := touchPolicyMapping[flagutil.MustString(flags, "touch-policy")]
 
-		// Do not set crv unless the flag is explicitly set by the user
+		// Do not set crv unless the flag is explicitly set by the user.
 		if kty != "EC" && !flags.Changed("crv") {
 			crv = ""
+		}
+		// Do not set alg on AKP keys unless the flag is explicitly set by the
+		// user. The default algorithm will be used instead.
+		if kty == "AKP" && !flags.Changed("alg") {
+			alg = ""
 		}
 		// Set kty RSA if the pss flag is passed
 		if pss {
