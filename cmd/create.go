@@ -18,6 +18,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -27,6 +28,7 @@ import (
 	"go.step.sm/crypto/kms/apiv1"
 	"go.step.sm/crypto/kms/softkms"
 	"go.step.sm/crypto/kms/tpmkms"
+	"go.step.sm/crypto/mldsa"
 	"go.step.sm/crypto/pemutil"
 	"go.step.sm/crypto/tpm/tss2"
 
@@ -41,21 +43,26 @@ var createCmd = &cobra.Command{
 	Long: `Creates a private key in the KMS and prints its public key.
 
 This command creates a new asymmetric key pair on the KMS. By default,
-it creates an EC P-256 key, but the --kty, --crv and --size flags can be
+it creates an EC P-384 key, but the --kty, --crv and --size flags can be
 combined to adjust the key properties. RSA and EC keys are broadly
 supported, but as of 2023 Ed25519 (OKP) support is very limited.
+
+ML-DSA keys are created with --kty AKP, and the --alg flag selects the
+parameter set: ML-DSA-44 (default), ML-DSA-65 or ML-DSA-87. ML-DSA is only
+available on some KMSs, and it requires a step-kms-plugin built with Go 1.27
+or later.
 
 For keys in AWS KMS, we recommend using --json for output, as you will need the
 generated key-id.
 
 Keys in a PKCS #11 module requires an id in hexadecimal as well as a label
 (e.g. pkcs11:id=10ab;object=my-label).`,
-	Example: `  # Create an EC P-256 private key in a PKCS #11 module:
+	Example: `  # Create an EC P-384 private key in a PKCS #11 module:
   step-kms-plugin create \
   'pkcs11:module-path=/path/to/libsofthsm2.so;token=softhsm;id=1000;object=my-key?pin-value=pass'
 
-  # Create an EC P-384 private key in a PKCS #11 module:
-  step-kms-plugin create --kty EC --crv P-384 \
+  # Create an EC P-256 private key in a PKCS #11 module:
+  step-kms-plugin create --kty EC --crv P-256 \
   --kms 'pkcs11:module-path=/path/to/libsofthsm2.so;token=softhsm?pin-source=/var/run/pass.txt' \
   'pkcs11:id=1000;object=my-key'
 
@@ -63,6 +70,15 @@ Keys in a PKCS #11 module requires an id in hexadecimal as well as a label
   step-kms-plugin create --kty RSA \
   --kms 'pkcs11:module-path=/path/to/libsofthsm2.so;token=softhsm?pin-value=pass' \
   'pkcs11:id=1000;object=my-rsa-key'
+
+  # Create an ML-DSA-44 key in a PKCS#11 module:
+  step-kms-plugin create --kty AKP \
+  --kms 'pkcs11:module-path=/path/to/libsofthsm2.so;token=softhsm?pin-value=pass' \
+  'pkcs11:id=1000;object=my-mldsa-key'
+
+  # Create an ML-DSA-65 key on Google's Cloud KMS:
+  step-kms-plugin create --kty AKP --alg ML-DSA-65 \
+  cloudkms:projects/my-project/locations/us-west1/keyRings/my-keyring/cryptoKeys/my-mldsa-key
 
   # Create a key on Google's Cloud KMS using gcloud credentials:
   step-kms-plugin create cloudkms:projects/my-project/locations/us-west1/keyRings/my-keyring/cryptoKeys/my-ec-key
@@ -81,22 +97,22 @@ Keys in a PKCS #11 module requires an id in hexadecimal as well as a label
   # Create a 2048-bit RSA key on a YubiKey:
   step-kms-plugin create --kty RSA --size 2048 yubikey:slot-id=82
 
-  # Create an EC P-256 private key on a YubiKey with the touch policy "always" and pin policy "once":
+  # Create an EC P-384 private key on a YubiKey with the touch policy "always" and pin policy "once":
   step-kms-plugin create --touch-policy always --pin-policy once yubikey:slot-id=82
 
   # Create an Attestation Key (AK) in the default TPM KMS:
   step-kms-plugin create --kty RSA --size 2048 'tpmkms:name=my-ak;ak=true'
 
-  # Create an EC P-256 private key in the default TPM KMS and print it using the TSS2 PEM format:
+  # Create an EC P-384 private key in the default TPM KMS and print it using the TSS2 PEM format:
   step-kms-plugin create --format TSS2 tpmkms:name=my-ec-key
 
-  # Create an EC P-256 private key in the TPM KMS, backed by /tmp/tpmobjects:
+  # Create an EC P-384 private key in the TPM KMS, backed by /tmp/tpmobjects:
   step-kms-plugin create my-tmp-ec-key --kms tpmkms:storage-directory=/tmp/tpmobjects
 
   # Create an RSA 4096 bits private key in the default TPM KMS:
   step-kms-plugin create --kty RSA --size 4096 tpmkms:name=my-rsa-key
 
-  # Create an EC P-256 private key, attested by an AK, in the default TPM KMS:
+  # Create an EC P-384 private key, attested by an AK, in the default TPM KMS:
   step-kms-plugin create 'tpmkms:name=my-ec-key;attest-by=my-ak'`,
 
 	RunE: func(cmd *cobra.Command, args []string) error {
@@ -116,9 +132,44 @@ Keys in a PKCS #11 module requires an id in hexadecimal as well as a label
 		pinPolicy := pinPolicyMapping[flagutil.MustString(flags, "pin-policy")]
 		touchPolicy := touchPolicyMapping[flagutil.MustString(flags, "touch-policy")]
 
-		// Do not set crv unless the flag is explicitly set by the user
+		// Do not set crv unless the flag is explicitly set by the user.
 		if kty != "EC" && !flags.Changed("crv") {
 			crv = ""
+		}
+		// ML-DSA keys use the kty AKP, and the alg defines the parameter set.
+		// The names of the parameter sets are also accepted as key types.
+		mldsaAlg := strings.HasPrefix(alg, "ML-DSA-")
+		switch {
+		case strings.HasPrefix(kty, "ML-DSA-"):
+			if flags.Changed("alg") && alg != kty {
+				return fmt.Errorf("flag --alg %s is incompatible with --kty %s", alg, kty)
+			}
+			kty, alg = "AKP", kty
+		case kty == "AKP":
+			// Use the default algorithm unless the flag is explicitly set by
+			// the user.
+			if !flags.Changed("alg") {
+				alg = ""
+			} else if !mldsaAlg {
+				return fmt.Errorf("flag --alg %s is incompatible with --kty AKP: options are ML-DSA-44, ML-DSA-65 or ML-DSA-87", alg)
+			}
+		case mldsaAlg:
+			// Set kty AKP if an ML-DSA algorithm is passed
+			if flags.Changed("kty") {
+				return fmt.Errorf("flag --alg %s is incompatible with --kty %s", alg, kty)
+			}
+			kty = "AKP"
+		}
+		if kty == "AKP" {
+			if flags.Changed("crv") {
+				return errors.New("flag --crv is incompatible with --kty AKP")
+			}
+			if pss {
+				return errors.New("flag --pss is incompatible with --kty AKP")
+			}
+			if !mldsa.Supported {
+				return errors.New("ML-DSA keys require a step-kms-plugin built with Go 1.27 or later")
+			}
 		}
 		// Set kty RSA if the pss flag is passed
 		if pss {
@@ -135,7 +186,7 @@ Keys in a PKCS #11 module requires an id in hexadecimal as well as a label
 
 		signatureAlgorithm := getSignatureAlgorithm(kty, crv, alg, pss)
 		if signatureAlgorithm == apiv1.UnspecifiedSignAlgorithm {
-			return fmt.Errorf("failed to get a signature algorithm with kty: %q, crv: %q, hash: %q", kty, crv, alg)
+			return fmt.Errorf("failed to get a signature algorithm with kty: %q, crv: %q, alg: %q", kty, crv, alg)
 		}
 
 		protectionLevel := getProtectionLevel(pl)
@@ -281,7 +332,18 @@ type okpParams struct {
 
 var okpSignatureAlgorithmMapping = map[okpParams]apiv1.SignatureAlgorithm{
 	{""}:        apiv1.PureEd25519,
-	{"ED25519"}: apiv1.PureEd25519,
+	{"Ed25519"}: apiv1.PureEd25519,
+}
+
+type akpParams struct {
+	alg string
+}
+
+var akpSignatureAlgorithmMapping = map[akpParams]apiv1.SignatureAlgorithm{
+	{""}:          apiv1.MLDSA44,
+	{"ML-DSA-44"}: apiv1.MLDSA44,
+	{"ML-DSA-65"}: apiv1.MLDSA65,
+	{"ML-DSA-87"}: apiv1.MLDSA87,
 }
 
 var pinPolicyMapping = map[string]apiv1.PINPolicy{
@@ -306,6 +368,8 @@ func getSignatureAlgorithm(kty, crv, alg string, pss bool) apiv1.SignatureAlgori
 		return rsaSignatureAlgorithmMapping[rsaParams{alg, pss}]
 	case "OKP":
 		return okpSignatureAlgorithmMapping[okpParams{crv}]
+	case "AKP":
+		return akpSignatureAlgorithmMapping[akpParams{alg}]
 	default:
 		return ecSignatureAlgorithmMapping[ecParams{crv}]
 	}
@@ -329,18 +393,21 @@ func init() {
 	flags := createCmd.Flags()
 	flags.SortFlags = false
 
-	kty := flagutil.UpperValue("kty", []string{"EC", "RSA", "OKP"}, "EC")
-	crv := flagutil.NormalizedValue("crv", []string{"P256", "P384", "P521", "Ed25519"}, "P256")
-	alg := flagutil.NormalizedValue("alg", []string{"SHA256", "SHA384", "SHA512"}, "SHA256")
+	kty := flagutil.UpperValue("kty", []string{"EC", "RSA", "OKP", "AKP", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87"}, "EC")
+	crv := flagutil.NormalizedValue("crv", []string{"P256", "P384", "P521", "Ed25519"}, "P384")
+	alg := flagutil.NormalizedValue("alg", []string{"SHA256", "SHA384", "SHA512", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87"}, "SHA256")
 	format := flagutil.NormalizedValue("format", []string{"PKIX", "PKCS1", "TSS2"}, "PKIX")
 	protectionLevel := flagutil.UpperValue("protection-level", []string{"SOFTWARE", "HSM"}, "SOFTWARE")
 	pinPolicy := flagutil.UpperValue("pin-policy", []string{"NEVER", "ALWAYS", "ONCE"}, "")
 	touchPolicy := flagutil.UpperValue("touch-policy", []string{"NEVER", "ALWAYS", "CACHED"}, "")
 
-	flags.Var(kty, "kty", "The key `type` to build the certificate upon.\nOptions are EC, RSA or OKP")
+	flags.Var(kty, "kty", "The key `type` to build the certificate upon.\nOptions are EC, RSA, OKP or AKP. Use AKP for ML-DSA keys; ML-DSA-44,\nML-DSA-65 and ML-DSA-87 are also accepted as a shorthand for AKP with\nthat algorithm")
 	flags.Var(crv, "crv", "The elliptic `curve` to use for EC and OKP key types.\nOptions are P256, P384, P521 or Ed25519 on OKP")
 	flags.Int("size", 3072, "The key size for an RSA key")
-	flags.Var(alg, "alg", "The hashing `algorithm` to use on RSA PKCS #1 and RSA-PSS signatures.\nOptions are SHA256, SHA384 or SHA512")
+	flags.Var(alg, "alg", "The hashing `algorithm` to use on RSA PKCS #1 and RSA-PSS signatures\n"+
+		`or the algorithm used on ML-DSA keys when --kty AKP is used. Options are:
+ * SHA256, SHA384 or SHA512 for RSA keys. Defaults to SHA256.
+ * ML-DSA-44, ML-DSA-65 or ML-DSA-87 for ML-DSA keys. Defaults to ML-DSA-44.`)
 	flags.Var(protectionLevel, "protection-level", "The protection `level` used on some Cloud KMSs.\nOptions are SOFTWARE or HSM")
 	flags.Var(pinPolicy, "pin-policy", "The pin `policy` used on YubiKey KMS.\nOptions are NEVER, ALWAYS or ONCE")
 	flags.Var(touchPolicy, "touch-policy", "The touch `policy` used on YubiKey KMS.\nOptions are NEVER, ALWAYS or CACHED")

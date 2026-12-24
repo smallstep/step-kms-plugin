@@ -39,6 +39,7 @@ import (
 	"go.step.sm/crypto/kms"
 	"go.step.sm/crypto/kms/apiv1"
 	"go.step.sm/crypto/kms/pkcs11"
+	"go.step.sm/crypto/mldsa"
 	"go.step.sm/crypto/sshutil"
 
 	"github.com/smallstep/step-kms-plugin/internal/flagutil"
@@ -50,13 +51,14 @@ var signCmd = &cobra.Command{
 	Short: "sign the given digest using the kms",
 	Long: `Signs a digest or a file using a key in the KMS.
 
-While RSA and EC signing schemes sign a SHA-2 digest of the data, Ed25519 signs
-the data itself. To accommodate either approach, this command accepts two formats
+While RSA and EC signing schemes sign a SHA-2 digest of the data, Ed25519 and
+ML-DSA sign the data itself. To accommodate either approach, this command accepts two formats
 of input to be signed: a hex digest as an optional parameter,
 or a binary data filename via the --in flag.
 
 If you use the --in flag with an EC or RSA key, this command will generate the
-digest of the data file for you.`,
+digest of the data file for you. Ed25519 and ML-DSA keys require the --in flag
+or the data passed by stdin, and ignore the --alg flag.`,
 	Example: `  # Sign the given file using a key in the PKCS #11 module.
   step-kms-plugin sign --in data.bin \
   --kms 'pkcs11:module-path=/path/to/libsofthsm2.so;token=softhsm?pin-value=pass' \
@@ -70,6 +72,11 @@ digest of the data file for you.`,
   step-kms-plugin sign --in data.bin --verify --alg SHA512 \
   --kms 'pkcs11:module-path=/path/to/libsofthsm2.so;token=softhsm?pin-value=pass' \
   'pkcs11:object=my-rsa-key'
+
+  # Sign and verify a file using an ML-DSA key in the PKCS #11 module:
+  step-kms-plugin sign --in data.bin --verify \
+  --kms 'pkcs11:module-path=/path/to/libsofthsm2.so;token=softhsm?pin-value=pass' \
+  'pkcs11:object=my-mldsa-key'
 
   # Sign a file using an Ed25519 key in the ssh-agent:
   step-kms-plugin sign --in data.bin sshagentkms:user@localhost
@@ -147,17 +154,15 @@ digest of the data file for you.`,
 			if err != nil {
 				return fmt.Errorf("failed to read file %q: %w", in, err)
 			}
-			if signsRawInput(pub) {
+			if signsRawInput(pub, so) {
 				digest = data
-			} else if hashFunc := so.HashFunc(); hashFunc != 0 {
-				h := hashFunc.New()
+			} else {
+				h := so.HashFunc().New()
 				h.Write(data)
 				digest = h.Sum(nil)
-			} else {
-				digest = data
 			}
 		case len(args) == 2:
-			if signsRawInput(pub) {
+			if signsRawInput(pub, so) {
 				return fmt.Errorf("flag --in is required for type %T", pub)
 			}
 			digest, err = hex.DecodeString(args[1])
@@ -201,15 +206,14 @@ digest of the data file for you.`,
 	},
 }
 
-func signsRawInput(pub crypto.PublicKey) bool {
-	switch pub.(type) {
-	case ed25519.PublicKey:
+// signsRawInput returns true if the key signs the data itself instead of a
+// digest of it. SSH keys always sign the data, the rest of the keys do it if
+// the signer options do not define a hash function, e.g. Ed25519 or ML-DSA.
+func signsRawInput(pub crypto.PublicKey, so crypto.SignerOpts) bool {
+	if _, ok := pub.(ssh.PublicKey); ok {
 		return true
-	case ssh.PublicKey:
-		return true
-	default:
-		return false
 	}
+	return so.HashFunc() == 0
 }
 
 func jwsSignature(sig []byte, pub crypto.PublicKey) ([]byte, error) {
@@ -294,6 +298,8 @@ func getSignerOptions(km kms.KeyManager, pub crypto.PublicKey, alg string, pss b
 		return h, nil
 	case ed25519.PublicKey:
 		return crypto.Hash(0), nil
+	case *mldsa.PublicKey:
+		return crypto.Hash(0), nil
 	case *agent.Key, ssh.PublicKey:
 		pk, err := sshutil.CryptoPublicKey(pub)
 		if err != nil {
@@ -316,6 +322,12 @@ func verifySignature(signer crypto.Signer, data, sig []byte, so crypto.SignerOpt
 		return rsa.VerifyPKCS1v15(pub, so.HashFunc(), data, sig) == nil
 	case ed25519.PublicKey:
 		return ed25519.Verify(pub, data, sig)
+	case *mldsa.PublicKey:
+		var opts *mldsa.Options
+		if o, ok := so.(*mldsa.Options); ok {
+			opts = o
+		}
+		return mldsa.Verify(pub, data, sig, opts) == nil
 	case ssh.PublicKey:
 		// Attempt to use the last signature if available.
 		if s, ok := signer.(interface{ LastSignature() *ssh.Signature }); ok {
@@ -358,10 +370,10 @@ func init() {
 	alg := flagutil.NormalizedValue("alg", []string{"SHA256", "SHA384", "SHA512"}, "SHA256")
 	format := flagutil.LowerValue("format", []string{"base64", "hex", "jws", "raw"}, "base64")
 
-	flags.Var(alg, "alg", "The hashing `algorithm` to use on RSA PKCS #1 and RSA-PSS signatures.\nOptions are SHA256, SHA384 or SHA512")
+	flags.Var(alg, "alg", "The hashing `algorithm` to use on RSA PKCS #1 and RSA-PSS signatures.\nOptions are SHA256, SHA384 or SHA512. Ignored on Ed25519 and ML-DSA keys")
 	flags.Bool("pss", false, "Use RSA-PSS signature scheme instead of RSA PKCS #1")
 	flags.String("salt-length", "auto", "The salt length used in the RSA-PSS signature scheme.\nOptions are auto (0), equal-hash (-1) or a positive integer")
 	flags.Var(format, "format", "The `format` to print the signature.\nOptions are base64, hex, jws, or raw")
-	flags.String("in", "", "The `file` to sign. Required for Ed25519 keys.")
+	flags.String("in", "", "The `file` to sign. Required for Ed25519 and ML-DSA keys.")
 	flags.Bool("verify", false, "Verify the signature with the public key")
 }
