@@ -1,6 +1,6 @@
 PKG?=github.com/smallstep/step-kms-plugin
 BINNAME?=step-kms-plugin
-GOLANG_CROSS_VERSION?=v1.26
+GOLANG_CROSS_VERSION?=v1.27
 
 # Set V to 1 for verbose output from the Makefile
 Q=$(if $V,,@)
@@ -124,6 +124,7 @@ govulncheck:
 release-dev:
 	$Q @docker run -it --rm --privileged -e CGO_ENABLED=1 \
 		-e GORELEASER_KEY=$(GORELEASER_KEY) \
+		-e GPG_PRIVATE_KEY_FILE=/dev/null \
 		-e IS_PRERELEASE=true \
 		--entrypoint /bin/bash \
 		-v $(DOCKER_SOCK):/var/run/docker.sock:Z \
