@@ -164,13 +164,16 @@ Keys in a PKCS #11 module requires an id in hexadecimal as well as a label
 			if flags.Changed("crv") {
 				return errors.New("flag --crv is incompatible with --kty AKP")
 			}
+			if pss {
+				return errors.New("flag --pss is incompatible with --kty AKP")
+			}
 			if !mldsa.Supported {
 				return errors.New("ML-DSA keys require a step-kms-plugin built with Go 1.27 or later")
 			}
 		}
 		// Set kty RSA if the pss flag is passed
 		if pss {
-			if !flags.Changed("kty") && kty != "AKP" {
+			if !flags.Changed("kty") {
 				kty = "RSA"
 			} else if kty != "RSA" {
 				return fmt.Errorf("flag --pss is incompatible with --kty %s", kty)

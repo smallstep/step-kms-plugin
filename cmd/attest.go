@@ -305,14 +305,7 @@ func getTPMSignatureAlgorithm(sig []byte) (int64, bool) {
 }
 
 func printAttestationObject(format string, certs []*x509.Certificate, signer crypto.Signer, data []byte, params *apiv1.CertificationParameters) error {
-	alg, hash, err := getAttestationAlgorithm(signer.Public())
-	if err != nil {
-		return err
-	}
-
-	stmt := map[string]interface{}{
-		"alg": alg,
-	}
+	stmt := map[string]any{}
 
 	switch format {
 	case "tpm":
@@ -324,11 +317,12 @@ func printAttestationObject(format string, certs []*x509.Certificate, signer cry
 			return errors.New("TPM key attestation requires CertificationParameters to be set")
 		}
 		// The alg identifies the algorithm used by the AK to sign certInfo, and
-		// not the one of the attested key. It falls back to the latter if the
-		// signature cannot be identified.
-		if sigAlg, ok := getTPMSignatureAlgorithm(params.CreateSignature); ok {
-			stmt["alg"] = sigAlg
+		// not the one of the attested key.
+		alg, ok := getTPMSignatureAlgorithm(params.CreateSignature)
+		if !ok {
+			return errors.New("TPM key attestation failed: unsupported signature algorithm in the certification signature")
 		}
+		stmt["alg"] = alg
 		stmt["ver"] = "2.0"
 		stmt["sig"] = params.CreateSignature // signature over the (empty) data is ignored for the tpm format
 		stmt["certInfo"] = params.CreateAttestation
@@ -337,6 +331,12 @@ func printAttestationObject(format string, certs []*x509.Certificate, signer cry
 		// Sign proves possession of private key. Per recommendation at
 		// https://w3c.github.io/webauthn/#sctn-signature-attestation-types, we use
 		// CBOR to encode the signature.
+		alg, hash, err := getAttestationAlgorithm(signer.Public())
+		if err != nil {
+			return err
+		}
+		stmt["alg"] = alg
+
 		digest := data
 		if hash != 0 {
 			h := hash.New()
