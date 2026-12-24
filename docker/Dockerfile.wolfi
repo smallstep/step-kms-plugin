@@ -1,10 +1,8 @@
-FROM cgr.dev/chainguard/wolfi-base:latest AS builder
+FROM golang:trixie AS builder
 
 WORKDIR /src
 COPY . .
 
-RUN apk update
-RUN apk add git make pkgconf gcc go
 RUN make V=1 build-fips
 
 FROM cgr.dev/chainguard/wolfi-base:latest
